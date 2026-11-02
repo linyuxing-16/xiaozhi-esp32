@@ -32,8 +32,12 @@ private:
     size_t encode_buf_size_ = 0;
 
     // 视频推流相关（StartStream/StopStream）
+    // 线程为 detached 模型：不保存 thread 对象，StopStream 只清标志位，
+    // 由线程自行退出（避免在主任务上下文调用 std::thread::join/get_id ——
+    // ESP-IDF 6.0 的 pthread_self() 对非 pthread 任务会触发断言崩溃）。
     std::atomic<bool> stream_running_{false};
-    std::thread stream_thread_;
+    std::atomic<bool> stream_exit_done_{true};   // 线程退出完成后置 true
+    std::thread stream_thread_;                  // 仅作为 detached 句柄容器，永不 join
     int stream_fps_ = 10;
     // 保护推流线程内部的 JPEG 编码缓冲，避免与 Capture()/Explain() 共享数据
     std::mutex stream_mutex_;

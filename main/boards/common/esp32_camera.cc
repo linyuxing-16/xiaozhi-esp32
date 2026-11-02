@@ -200,6 +200,10 @@ bool Esp32Camera::StartStream(int fps, int width, int height) {
     }
     stream_fps_ = fps;
 
+    stream_exit_done_.store(false);
+    if (stream_thread_.joinable()) {
+        stream_thread_.detach();  // 上一次的线程对象（已结束或仍在收尾），移交后不再管理
+    }
     stream_running_.store(true);
     stream_thread_ = std::thread([this]() {
         int fail_count = 0;
@@ -222,6 +226,51 @@ bool Esp32Camera::StartStream(int fps, int width, int height) {
                 if (on_frame_) {
                     VideoFrame frame{fb->buf, fb->len, timestamp_ms};
                     on_frame_(frame);
+                }
+            } else if (fb->format == PIXFORMAT_RGB565 && swap_bytes_enabled_) {
+                // RGB565 帧需要先交换字节序再编码（与 Capture() 的预览路径一致），
+                // 否则 JPEG 解码后色度错乱（伪彩色块、亮度轮廓完好）。
+                // 编码缓冲与 Capture() 共用 encode_buf_，由 stream_mutex_ 保护。
+                std::lock_guard<std::mutex> lock(stream_mutex_);
+                size_t pixel_count = (size_t)fb->width * (size_t)fb->height;
+                size_t data_size = pixel_count * 2;
+                if (encode_buf_size_ < data_size) {
+                    if (encode_buf_) {
+                        heap_caps_free(encode_buf_);
+                        encode_buf_size_ = 0;
+                    }
+                    encode_buf_ =
+                        (uint8_t*)heap_caps_malloc(data_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                    if (encode_buf_ == nullptr) {
+                        ESP_LOGE(TAG, "Failed to allocate stream encode buffer");
+                        esp_camera_fb_return(fb);
+                        continue;
+                    }
+                    encode_buf_size_ = data_size;
+                }
+                uint16_t* src = (uint16_t*)fb->buf;
+                uint16_t* dst = (uint16_t*)encode_buf_;
+                for (size_t i = 0; i < pixel_count; i++) {
+                    dst[i] = __builtin_bswap16(src[i]);
+                }
+
+                stream_jpeg_buf_.clear();
+                bool ok = image_to_jpeg_cb(
+                    encode_buf_, data_size, fb->width, fb->height, V4L2_PIX_FMT_RGB565, 80,
+                    [](void* arg, size_t index, const void* data, size_t len) -> size_t {
+                        if (index == 0 && data != nullptr && len > 0) {
+                            auto* out = static_cast<std::vector<uint8_t>*>(arg);
+                            const auto* bytes = static_cast<const uint8_t*>(data);
+                            out->insert(out->end(), bytes, bytes + len);
+                        }
+                        return len;
+                    },
+                    &stream_jpeg_buf_);
+                if (ok && !stream_jpeg_buf_.empty() && on_frame_) {
+                    VideoFrame frame{stream_jpeg_buf_.data(), stream_jpeg_buf_.size(), timestamp_ms};
+                    on_frame_(frame);
+                } else if (!ok) {
+                    ESP_LOGW(TAG, "Stream: JPEG encode failed (RGB565 swapped)");
                 }
             } else {
                 // 非 JPEG 格式：复用现有软件编码器转成 JPEG 后回调
@@ -275,7 +324,9 @@ bool Esp32Camera::StartStream(int fps, int width, int height) {
             esp_camera_fb_return(fb);
             vTaskDelay(pdMS_TO_TICKS(1000 / stream_fps_));
         }
+        stream_exit_done_.store(true);
     });
+    stream_thread_.detach();
     ESP_LOGI(TAG, "Video stream started at %d fps", stream_fps_);
     return true;
 #else
@@ -287,16 +338,18 @@ bool Esp32Camera::StartStream(int fps, int width, int height) {
 }
 
 void Esp32Camera::StopStream() {
-    stream_running_.store(false);
-    if (!stream_thread_.joinable()) {
-        return;
+    // 注意：这里可能在主事件循环（非 pthread 任务）上下文中被调用。
+    // ESP-IDF 6.0 的 pthread_self() 对未注册的任务会触发断言崩溃
+    // （assert failed: pthread_self pthread.c:583），因此禁止在这里
+    // 调用 std::thread::join() / std::this_thread::get_id()。
+    // 采用 detached 模型：只清停止标志，轮询等待流线程自行退出。
+    if (!stream_running_.exchange(false)) {
+        return;  // 本来就没在跑
     }
-    if (stream_thread_.get_id() == std::this_thread::get_id()) {
-        // 理论上不会发生；避免在推流线程内 join 自身
-        stream_thread_.detach();
-        return;
+    // 最多等 3 个帧周期（vTaskDelay 需要在任务上下文；此处必为任务上下文）
+    for (int i = 0; i < 60 && !stream_exit_done_.load(); i++) {
+        vTaskDelay(pdMS_TO_TICKS(50));
     }
-    stream_thread_.join();
     ESP_LOGI(TAG, "Video stream stopped");
 }
 
