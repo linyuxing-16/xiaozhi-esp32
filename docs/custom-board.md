@@ -147,6 +147,13 @@ or performance reasons may set `CONFIG_WAKE_WORD_DISABLED=y` in
 `sdkconfig_append`. The build script preserves this opt-out and reports the
 variant's `wake_word_supported` as `false`.
 
+Shared OLED/LCD Kconfig choices do not imply that every listed panel is
+implemented by every board. The build script exposes `display_model` options
+only when the board's own source/config references the corresponding
+`CONFIG_OLED_*` or `CONFIG_LCD_*` symbol. Add the panel initialization and all
+required dimensions/backlight settings together when supporting another
+model. Fixed-display boards without model branches do not expose this option.
+
 ### 3. Implement the Board Class
 
 Create `my_custom_board.cc` containing the board-level implementation.
@@ -433,6 +440,24 @@ The script:
 - Passes the selected build's `name` as the reported firmware variant name.
 - Builds `build/merged-binary.bin` without creating a ZIP by default. Pass
   `--zip` to recreate `releases/v<version>_<name>.zip`.
+
+#### Windows: `FileNotFoundError` while unpacking `esp_video`
+
+If `idf.py set-target` fails on `example_video_common_board.h` under
+`Espressif\ComponentManager\Cache`, the full path may exceed the Windows
+path limit for the process unpacking the component. Moving the project
+won't shorten this cache path.
+
+In an ESP-IDF PowerShell terminal, set a short, writable cache path and
+retry the failed command. For example, for ESP32-S3:
+
+```powershell
+$env:IDF_COMPONENT_CACHE_PATH = "$HOME\.idf-cache"
+idf.py set-target esp32s3
+```
+
+The setting applies to this terminal session. The Component Manager will
+download any dependencies missing from the new cache. See [#2514](https://github.com/78/xiaozhi-esp32/issues/2514).
 
 #### Windows: command line too long
 

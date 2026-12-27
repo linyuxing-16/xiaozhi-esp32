@@ -60,6 +60,10 @@ public:
 
 protected:
     std::function<void(const VideoFrame&)> on_frame_;
+
+    virtual std::expected<std::string, std::string> Explain(const std::string& question,
+                                                            const std::string& url,
+                                                            const std::string& token) = 0;
 };
 
 #endif  // CAMERA_H

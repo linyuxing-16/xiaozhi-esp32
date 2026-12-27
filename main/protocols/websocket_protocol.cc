@@ -14,7 +14,12 @@
 
 WebsocketProtocol::WebsocketProtocol() { event_group_handle_ = xEventGroupCreate(); }
 
-WebsocketProtocol::~WebsocketProtocol() { vEventGroupDelete(event_group_handle_); }
+WebsocketProtocol::~WebsocketProtocol() {
+    websocket_.reset();
+    if (event_group_handle_ != nullptr) {
+        vEventGroupDelete(event_group_handle_);
+    }
+}
 
 bool WebsocketProtocol::Start() {
     // Only connect to server when audio channel is needed
@@ -134,36 +139,37 @@ bool WebsocketProtocol::OpenAudioChannel() {
 
     websocket_->OnData([this](const char* data, size_t len, bool binary) {
         if (binary) {
-            if (on_incoming_audio_ != nullptr) {
-                if (version_ == 2) {
-                    BinaryProtocol2* bp2 = (BinaryProtocol2*)data;
-                    bp2->version = ntohs(bp2->version);
-                    bp2->type = ntohs(bp2->type);
-                    bp2->timestamp = ntohl(bp2->timestamp);
-                    bp2->payload_size = ntohl(bp2->payload_size);
-                    auto payload = (uint8_t*)bp2->payload;
-                    on_incoming_audio_(std::make_unique<AudioStreamPacket>(AudioStreamPacket{
-                        .sample_rate = server_sample_rate_,
-                        .frame_duration = server_frame_duration_,
-                        .timestamp = bp2->timestamp,
-                        .payload = std::vector<uint8_t>(payload, payload + bp2->payload_size)}));
-                } else if (version_ == 3) {
-                    BinaryProtocol3* bp3 = (BinaryProtocol3*)data;
-                    bp3->type = bp3->type;
-                    bp3->payload_size = ntohs(bp3->payload_size);
-                    auto payload = (uint8_t*)bp3->payload;
-                    on_incoming_audio_(std::make_unique<AudioStreamPacket>(AudioStreamPacket{
-                        .sample_rate = server_sample_rate_,
-                        .frame_duration = server_frame_duration_,
-                        .timestamp = 0,
-                        .payload = std::vector<uint8_t>(payload, payload + bp3->payload_size)}));
-                } else {
-                    on_incoming_audio_(std::make_unique<AudioStreamPacket>(AudioStreamPacket{
-                        .sample_rate = server_sample_rate_,
-                        .frame_duration = server_frame_duration_,
-                        .timestamp = 0,
-                        .payload = std::vector<uint8_t>((uint8_t*)data, (uint8_t*)data + len)}));
+            // The server controls these bytes: never trust payload_size beyond the frame.
+            auto payload = reinterpret_cast<const uint8_t*>(data);
+            size_t payload_size = len;
+            uint32_t timestamp = 0;
+            size_t header_size = 0;
+            if (version_ == 2) {
+                header_size = sizeof(BinaryProtocol2);
+                if (len >= header_size) {
+                    auto bp2 = reinterpret_cast<const BinaryProtocol2*>(data);
+                    timestamp = ntohl(bp2->timestamp);
+                    payload_size = ntohl(bp2->payload_size);
                 }
+            } else if (version_ == 3) {
+                header_size = sizeof(BinaryProtocol3);
+                if (len >= header_size) {
+                    payload_size =
+                        ntohs(reinterpret_cast<const BinaryProtocol3*>(data)->payload_size);
+                }
+            }
+            if (len < header_size || payload_size > len - header_size) {
+                ESP_LOGE(TAG, "Invalid audio frame for protocol version %d: payload=%zu, frame=%zu",
+                         version_, payload_size, len);
+                return;
+            }
+            payload += header_size;
+            if (on_incoming_audio_ != nullptr) {
+                on_incoming_audio_(std::make_unique<AudioStreamPacket>(AudioStreamPacket{
+                    .sample_rate = server_sample_rate_,
+                    .frame_duration = server_frame_duration_,
+                    .timestamp = timestamp,
+                    .payload = std::vector<uint8_t>(payload, payload + payload_size)}));
             }
         } else {
             // Parse JSON data
@@ -239,17 +245,13 @@ std::string WebsocketProtocol::GetHelloMessage() {
     cJSON* root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "type", "hello");
     cJSON_AddNumberToObject(root, "version", version_);
-    cJSON* features = cJSON_CreateObject();
-#if CONFIG_USE_SERVER_AEC
-    cJSON_AddBoolToObject(features, "aec", true);
-#endif
-    cJSON_AddBoolToObject(features, "mcp", true);
+    AddClientCapabilities(root);
 #if CONFIG_XIAOZHI_VIDEO_STREAM
     // 能力协商：声明设备支持视频帧上行（type=2）
-    cJSON_AddBoolToObject(features, "video", true);
+    if (auto features = cJSON_GetObjectItem(root, "features"); features != nullptr) {
+        cJSON_AddBoolToObject(features, "video", true);
+    }
 #endif
-    cJSON_AddItemToObject(root, "features", features);
-    AddTextFontCapabilities(root);
     cJSON_AddStringToObject(root, "transport", "websocket");
     cJSON* audio_params = cJSON_CreateObject();
     cJSON_AddStringToObject(audio_params, "format", "opus");

@@ -1,7 +1,9 @@
 #include "ota.h"
-#include "system_info.h"
-#include "settings.h"
 #include "assets/lang_config.h"
+#include "cjson_utils.h"
+#include "protocols/protocol.h"
+#include "settings.h"
+#include "system_info.h"
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -13,18 +15,53 @@
 #include <esp_efuse.h>
 #include <esp_efuse_table.h>
 #include <esp_heap_caps.h>
+#include <http_parser.h>
+#include <strings.h>
 #ifdef SOC_HMAC_SUPPORTED
 #include <esp_hmac.h>
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <expected>
 #include <system_error>
 #include <vector>
 
 #define TAG "Ota"
+
+bool Ota::IsValidUrl(std::string_view url) {
+    if (url.empty()) {
+        return true;
+    }
+    if (url.size() > kMaxUrlLength ||
+        !((url.size() >= 7 && strncasecmp(url.data(), "http://", 7) == 0) ||
+          (url.size() >= 8 && strncasecmp(url.data(), "https://", 8) == 0))) {
+        return false;
+    }
+
+    for (std::size_t i = 0; i < url.size(); ++i) {
+        const auto c = static_cast<unsigned char>(url[i]);
+        if (c <= ' ' || c >= 0x7f || c == '\\') {
+            return false;
+        }
+        if (c == '%' &&
+            (i + 2 >= url.size() || !std::isxdigit(static_cast<unsigned char>(url[i + 1])) ||
+             !std::isxdigit(static_cast<unsigned char>(url[i + 2])))) {
+            return false;
+        }
+    }
+
+    http_parser_url parsed{};
+    return http_parser_parse_url(url.data(), url.size(), 0, &parsed) == 0 &&
+           (parsed.field_set & (1 << UF_SCHEMA)) && (parsed.field_set & (1 << UF_HOST)) &&
+           parsed.field_data[UF_HOST].len > 0 &&
+           (!(parsed.field_set & (1 << UF_PORT)) || parsed.port > 0);
+}
 
 Ota::Ota() {
 #ifdef ESP_EFUSE_BLOCK_USR_DATA
@@ -56,6 +93,10 @@ Ota::~Ota() {
 std::string Ota::GetCheckVersionUrl() {
     Settings settings("wifi", false);
     std::string url = settings.GetString("ota_url");
+    if (!IsValidUrl(url)) {
+        ESP_LOGW(TAG, "Ignoring invalid saved OTA URL; using the default");
+        url.clear();
+    }
     if (url.empty()) {
         url = CONFIG_OTA_URL;
     }
@@ -81,9 +122,7 @@ std::unique_ptr<Http> Ota::SetupHttp() {
     return http;
 }
 
-/* 
- * Specification: https://ccnphfhqs21z.feishu.cn/wiki/FjW6wZmisimNBBkov6OcmfvknVd
- */
+// Device-facing OTA contract: docs/ota.md.
 NetworkResult<> Ota::CheckVersion() {
     auto& board = Board::GetInstance();
     auto app_desc = esp_app_get_description();
@@ -93,7 +132,7 @@ NetworkResult<> Ota::CheckVersion() {
     ESP_LOGI(TAG, "Current version: %s", current_version_.c_str());
 
     std::string url = GetCheckVersionUrl();
-    if (url.length() < 10) {
+    if (url.empty() || !IsValidUrl(url)) {
         ESP_LOGE(TAG, "Check version URL is not properly set");
         return std::unexpected(NetworkError::InvalidArgument());
     }
@@ -101,6 +140,24 @@ NetworkResult<> Ota::CheckVersion() {
     auto http = SetupHttp();
 
     std::string data = board.GetSystemInfoJson();
+    const auto root_start = data.find_first_not_of(" \r\n\t");
+    const auto root_end = data.find_last_not_of(" \r\n\t");
+    if (root_start != std::string::npos && data[root_start] == '{' && data[root_end] == '}') {
+        CJsonUniquePtr protocol(cJSON_CreateObject());
+        if (protocol == nullptr) {
+            return std::unexpected(NetworkError::ProtocolError());
+        }
+        Protocol::AddClientCapabilities(protocol.get(), false);
+        CJsonStringUniquePtr encoded(cJSON_PrintUnformatted(protocol.get()));
+        if (encoded == nullptr) {
+            return std::unexpected(NetworkError::ProtocolError());
+        }
+        // The board returns a root object. Append the serialized property without building
+        // a second tree of device/partition information on memory-constrained targets.
+        const auto first_property = data.find_first_not_of(" \r\n\t", root_start + 1);
+        data.insert(root_end, std::string(first_property == root_end ? "" : ",") +
+                                  "\"protocol\":" + encoded.get());
+    }
     std::string method = data.length() > 0 ? "POST" : "GET";
     http->SetContent(std::move(data));
 
@@ -205,19 +262,32 @@ NetworkResult<> Ota::CheckVersion() {
         cJSON *timezone_offset = cJSON_GetObjectItem(server_time, "timezone_offset");
         
         if (cJSON_IsNumber(timestamp)) {
-            // 设置系统时间
+            // Set system time. `timestamp` is epoch milliseconds in UTC, which is also what SNTP
+            // yields, so both sources share one basis. Keep the clock in UTC and apply the
+            // timezone to local-time formatting via POSIX TZ instead of mutating the epoch.
             struct timeval tv;
             double ts = timestamp->valuedouble;
-            
-            // 如果有时区偏移，计算本地时间
-            if (cJSON_IsNumber(timezone_offset)) {
-                ts += (timezone_offset->valueint * 60 * 1000); // 转换分钟为毫秒
-            }
-            
+
             tv.tv_sec = (time_t)(ts / 1000);  // 转换毫秒为秒
             tv.tv_usec = (suseconds_t)((long long)ts % 1000) * 1000;  // 剩余的毫秒转换为微秒
             settimeofday(&tv, NULL);
             has_server_time_ = true;
+
+            if (cJSON_IsNumber(timezone_offset)) {
+                int offset_min = timezone_offset->valueint;
+                ESP_LOGI(TAG, "Server timezone offset: %d minutes", offset_min);
+
+                // POSIX TZ offsets have the opposite sign: UTC+8 (+480 min) -> "UTC-08:00".
+                // Format with hours and minutes so non-whole-hour zones (e.g. +330/+345) work.
+                int abs_min = offset_min < 0 ? -offset_min : offset_min;
+                char tz[24];
+                snprintf(tz, sizeof(tz), "UTC%c%02d:%02d",
+                         offset_min >= 0 ? '-' : '+',
+                         abs_min / 60, abs_min % 60);
+                setenv("TZ", tz, 1);
+                tzset();
+                ESP_LOGI(TAG, "Applied timezone via TZ=%s", tz);
+            }
         }
     } else {
         ESP_LOGW(TAG, "No server_time section found!");
@@ -327,6 +397,9 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
         auto ret = http->Read(buffer + buffer_offset, PAGE_SIZE - buffer_offset);
         if (!ret) {
             ESP_LOGE(TAG, "Failed to read HTTP data: %s", ret.error().ToString().c_str());
+            if (image_header_checked) {
+                esp_ota_abort(update_handle);
+            }
             heap_caps_free(buffer);
             return false;
         }
@@ -508,6 +581,10 @@ esp_err_t Ota::Activate() {
     }
 
     std::string url = GetCheckVersionUrl();
+    if (url.empty() || !IsValidUrl(url)) {
+        ESP_LOGE(TAG, "Activation URL is not properly set");
+        return ESP_ERR_INVALID_ARG;
+    }
     if (url.back() != '/') {
         url += "/activate";
     } else {

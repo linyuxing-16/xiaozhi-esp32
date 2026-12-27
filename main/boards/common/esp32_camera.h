@@ -57,4 +57,8 @@ public:
     // 视频推流：仅在 CONFIG_XIAOZHI_VIDEO_STREAM 打开时真正启用
     virtual bool StartStream(int fps, int width, int height) override;
     virtual void StopStream() override;
+
+    std::expected<std::string, std::string> Explain(const std::string& question,
+                                                    const std::string& url,
+                                                    const std::string& token) override;
 };

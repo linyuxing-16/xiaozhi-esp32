@@ -34,7 +34,7 @@ _WAKE_WORD_TARGETS = (
     "esp32p4",
     "esp32s31",
 )
-_WAKE_WORD_MODEL_PATTERN = re.compile(r"^wn9[sl]?_[a-z0-9_]+$")
+_WAKE_WORD_MODEL_PATTERN = re.compile(r"^wn(?:9[sl]?|10)_[a-z0-9_]+$")
 _ESP_SR_KCONFIG = Path(
     "managed_components/espressif__esp-sr/Kconfig.projbuild"
 )
@@ -376,6 +376,75 @@ def _wake_word_sdkconfig_options(
     options.extend((f"{implementation}=y", f"{model_symbol}=y"))
     return normalized, options, [implementation, model_symbol]
 
+
+def _kconfig_string_option(symbol: str, value: str) -> str:
+    """Render a Kconfig string assignment with escaped quotes and backslashes.
+
+    kconfgen truncates unescaped quotes, drops lone backslashes and ignores
+    assignments containing line breaks, so a display phrase such as
+    `Say "Hi"` must be escaped and must stay on one line.
+    """
+    if "\n" in value or "\r" in value:
+        raise ValueError(f"{symbol} must be a single line, got a line break")
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'{symbol}="{escaped}"'
+
+
+def _wake_word_model_id_option(model: str) -> str:
+    """Record which model the automatic phrase belongs to.
+
+    The firmware compares this id against the model actually loaded from the
+    assets package; a replacement package can ship a different model, and the
+    hint must not show a phrase that no longer matches it.
+    """
+    return _kconfig_string_option("CONFIG_WAKE_WORD_MODEL_ID", model)
+
+
+def _wake_word_display_option(
+    model: str,
+    display_name: Optional[str] = None,
+    kconfig_path: Path = _ESP_SR_KCONFIG,
+) -> Optional[str]:
+    """Resolve the startup-hint display name for the selected wake-word model.
+
+    An explicit display name wins; otherwise the model's phrase from the
+    ESP-SR Kconfig is used. When the component is not resolved yet or the model
+    is unknown, no option is emitted and the firmware keeps parsing the words
+    from the model metadata at runtime.
+    """
+    if display_name:
+        return _kconfig_string_option("CONFIG_WAKE_WORD_DISPLAY_NAME", display_name)
+    if not kconfig_path.exists():
+        return None
+    for item in _collect_wake_words(kconfig_path):
+        if item["model"] == model and item["phrase"]:
+            return _kconfig_string_option(
+                "CONFIG_WAKE_WORD_DISPLAY_NAME", str(item["phrase"])
+            )
+    return None
+
+
+def _late_wake_word_display_options(
+    model: str,
+    display_name: Optional[str],
+    display_name_option: Optional[str],
+    kconfig_path: Path = _ESP_SR_KCONFIG,
+) -> list[str]:
+    """Resolve the default phrase after ESP-SR is available.
+
+    On a clean checkout the managed components are not resolved yet when the
+    build options are computed, so the model phrase cannot be looked up. The
+    first configure resolves the components; this returns the missing options
+    so the build can re-run configure with them. An explicit display name or
+    an already-resolved option needs nothing.
+    """
+    if display_name or display_name_option is not None:
+        return []
+    late_option = _wake_word_display_option(model, kconfig_path=kconfig_path)
+    if late_option is None:
+        return []
+    return [late_option, _wake_word_model_id_option(model)]
+
 ################################################################################
 # board / variant related functions
 ################################################################################
@@ -395,6 +464,10 @@ _DYNAMIC_CAMERA_MIRROR_BOARD_CONFIGS = {
     "CONFIG_BOARD_TYPE_ESP_SPARKBOT",
     "CONFIG_BOARD_TYPE_M5STACK_ATOM_S3R_CAM_M12_ECHO_BASE",
     "CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER",
+}
+_AUTO_CAMERA_ORIENTATION_BOARD_CONFIGS = {
+    # These boards provide sensor-specific defaults while allowing explicit overrides.
+    "CONFIG_BOARD_TYPE_ESP32_S31_KORVO_1",
 }
 _OPTIONAL_CAMERA_ENABLE_SYMBOLS = {
     # ESP-VOCAT only constructs EspVideo when its optional USB UVC transport
@@ -505,6 +578,7 @@ def _build_option_definitions(
         raise ValueError(f"build {build.get('name')!r} sdkconfig_append must be a string list")
     assignments = _sdkconfig_assignments(sdkconfig_append)
     source = _board_source_text(board)
+    display_symbols = set(re.findall(r"\bCONFIG_(?:OLED|LCD)_[A-Z0-9_]+\b", source))
     definitions: list[dict[str, Any]] = []
 
     network_choice = _kconfig_choice("XIAOZHI_NETWORK_TYPE")
@@ -527,7 +601,16 @@ def _build_option_definitions(
         choice = _kconfig_choice(choice_name)
         if board_config not in choice["board_configs"]:
             continue
-        entries = [entry for entry in choice["entries"] if entry["value"] != "LCD_CUSTOM"]
+        # A shared Kconfig choice can contain panels that this board has not
+        # implemented. Only expose models selected by its own source/config;
+        # fixed-display boards with no model branches need no selector.
+        entries = [
+            entry for entry in choice["entries"]
+            if entry["value"] != "LCD_CUSTOM"
+            and f"CONFIG_{entry['value']}" in display_symbols
+        ]
+        if not entries:
+            continue
         definitions.append({
             "key": "display_model",
             "type": "select",
@@ -606,6 +689,16 @@ def _build_option_definitions(
         )
     )
     if has_common_camera and board_config not in _DYNAMIC_CAMERA_MIRROR_BOARD_CONFIGS:
+        if board_config in _AUTO_CAMERA_ORIENTATION_BOARD_CONFIGS:
+            definitions.append({
+                "key": "camera_orientation",
+                "type": "select",
+                "default": "auto",
+                "choices": [
+                    {"value": "auto", "label": "Sensor default"},
+                    {"value": "manual", "label": "Manual"},
+                ],
+            })
         definitions.extend((
             {"key": "camera_hmirror", "type": "boolean", "default": False},
             {"key": "camera_vflip", "type": "boolean", "default": False},
@@ -655,6 +748,13 @@ def _normalize_build_options(
                 )
         normalized[key] = value
 
+    if (
+        "camera_orientation" in by_key
+        and "camera_orientation" not in requested
+        and {"camera_hmirror", "camera_vflip"}.intersection(requested)
+    ):
+        normalized["camera_orientation"] = "manual"
+
     if normalized.get("display_style") != "default" and "multiline_chat" in normalized:
         normalized["multiline_chat"] = False
     return normalized
@@ -678,13 +778,13 @@ def _build_options_sdkconfig(
 
     if "display_model" in options:
         selected = options["display_model"]
-        for choice in by_key["display_model"]["choices"]:
+        # Clear the entire shared choice, including panels hidden for this
+        # board, so a previous configuration cannot keep an unsupported model.
+        choice_name = (
+            "DISPLAY_LCD_TYPE" if str(selected).startswith("LCD_") else "DISPLAY_OLED_TYPE"
+        )
+        for choice in _kconfig_choice(choice_name)["entries"]:
             result.append(f"CONFIG_{choice['value']}={'y' if choice['value'] == selected else 'n'}")
-        if isinstance(selected, str) and selected.startswith("LCD_"):
-            # LCD_CUSTOM is intentionally not exposed in the cloud UI because
-            # it requires source-level panel configuration, but it is still a
-            # sibling in the Kconfig choice and must be disabled explicitly.
-            result.append("CONFIG_LCD_CUSTOM=n")
 
     if "display_style" in options:
         selected = options["display_style"]
@@ -728,7 +828,9 @@ def _build_options_sdkconfig(
             f"CONFIG_USE_ESP_BLUFI_WIFI_PROVISIONING={'y' if blufi else 'n'}",
         ))
 
-    if "camera_hmirror" in options or "camera_vflip" in options:
+    if options.get("camera_orientation") == "auto":
+        result.append("CONFIG_XIAOZHI_CAMERA_MIRROR_CONFIGURED=n")
+    elif "camera_hmirror" in options or "camera_vflip" in options:
         result.extend((
             "CONFIG_XIAOZHI_CAMERA_MIRROR_CONFIGURED=y",
             f"CONFIG_XIAOZHI_CAMERA_HMIRROR={'y' if options.get('camera_hmirror') else 'n'}",
@@ -1518,6 +1620,7 @@ def build_board(
     create_zip: bool = False,
     language: Optional[str] = None,
     wake_word: Optional[str] = None,
+    wake_word_display_name: Optional[str] = None,
     build_options: Optional[dict[str, object]] = None,
     idf_version: tuple[int, int, int] = (6, 0, 0),
 ) -> None:
@@ -1631,6 +1734,13 @@ def build_board(
             )
         user_options.extend(wake_word_options)
         validation_symbols.append((wake_word_symbols, "--wake-word"))
+        display_name_option = _wake_word_display_option(
+            selected_wake_word,
+            wake_word_display_name,
+        )
+        if display_name_option is not None:
+            user_options.append(display_name_option)
+            user_options.append(_wake_word_model_id_option(selected_wake_word))
 
         # A build entry may carry semantic defaults to preserve an existing
         # board-specific behavior after it moves out of hardcoded C++.
@@ -1679,6 +1789,23 @@ def build_board(
             name,
             preview,
         )
+        late_display_options = _late_wake_word_display_options(
+            selected_wake_word,
+            wake_word_display_name,
+            display_name_option,
+        )
+        if late_display_options:
+            sdkconfig_append = _merge_sdkconfig_options(
+                sdkconfig_append,
+                late_display_options,
+            )
+            _configure_build(
+                target,
+                sdkconfig_append,
+                name,
+                preview,
+            )
+            display_name_option = late_display_options[0]
         for symbols, option_name in validation_symbols:
             _validate_configured_symbols(symbols, option_name)
         _validate_configured_options(build_option_sdkconfig, "--build-options-json")
@@ -1786,6 +1913,15 @@ def main(argv: Optional[list[str]] = None) -> None:
         ),
     )
     parser.add_argument(
+        "--wake-word-display-name",
+        metavar="PHRASE",
+        help=(
+            "Human-readable wake phrase for the startup hint. Defaults to the "
+            "selected model's phrase; without it the firmware shows the words "
+            "parsed from the model metadata"
+        ),
+    )
+    parser.add_argument(
         "--build-options-json",
         metavar="JSON",
         help=(
@@ -1819,6 +1955,7 @@ def main(argv: Optional[list[str]] = None) -> None:
             or args.name
             or args.language
             or args.wake_word
+            or args.wake_word_display_name is not None
             or args.build_options_json
             or args.zip
             or args.json
@@ -1838,6 +1975,7 @@ def main(argv: Optional[list[str]] = None) -> None:
             or args.name
             or args.language
             or args.wake_word
+            or args.wake_word_display_name is not None
             or args.build_options_json
             or args.zip
         ):
@@ -1859,6 +1997,7 @@ def main(argv: Optional[list[str]] = None) -> None:
             or args.name
             or args.language
             or args.wake_word
+            or args.wake_word_display_name is not None
             or args.build_options_json
             or args.zip
         ):
@@ -1887,6 +2026,7 @@ def main(argv: Optional[list[str]] = None) -> None:
             or args.name
             or args.language
             or args.wake_word
+            or args.wake_word_display_name is not None
             or args.build_options_json
         ):
             parser.error(
@@ -1966,6 +2106,7 @@ def main(argv: Optional[list[str]] = None) -> None:
             create_zip=args.zip,
             language=args.language,
             wake_word=args.wake_word,
+            wake_word_display_name=args.wake_word_display_name,
             build_options=parsed_build_options,
             idf_version=idf_version,
         )

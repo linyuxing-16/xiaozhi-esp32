@@ -4,6 +4,8 @@ import os
 import contextlib
 import io
 import re
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -1014,6 +1016,103 @@ class BuildOptionTests(unittest.TestCase):
             ):
                 build._collect_wake_words(missing)
 
+    def test_wake_word_display_option_prefers_explicit_name(self):
+        self.assertEqual(
+            build._wake_word_display_option(
+                "wn10_ru_privetesp",
+                "Привет ESP",
+                kconfig_path=Path("/missing/kconfig"),
+            ),
+            'CONFIG_WAKE_WORD_DISPLAY_NAME="Привет ESP"',
+        )
+
+    def test_wake_word_display_option_falls_back_to_model_phrase(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            kconfig = Path(temp_dir) / "Kconfig.projbuild"
+            kconfig.write_text(
+                'config SR_WN_WN10_RU_PRIVETESP\n'
+                '    bool "Привет ESP (wn10_ru_privetesp)"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                build._wake_word_display_option(
+                    "wn10_ru_privetesp",
+                    kconfig_path=kconfig,
+                ),
+                'CONFIG_WAKE_WORD_DISPLAY_NAME="Привет ESP"',
+            )
+            # Unknown models and unresolved components change nothing: the
+            # firmware keeps parsing the words from the model metadata.
+            self.assertIsNone(
+                build._wake_word_display_option("wn10_unknown", kconfig_path=kconfig)
+            )
+            self.assertIsNone(
+                build._wake_word_display_option(
+                    "wn10_ru_privetesp",
+                    kconfig_path=Path(temp_dir) / "missing-kconfig",
+                )
+            )
+
+    def test_wake_word_display_option_escapes_kconfig_strings(self):
+        self.assertEqual(
+            build._kconfig_string_option(
+                "CONFIG_WAKE_WORD_DISPLAY_NAME", 'Say "Hi"'
+            ),
+            'CONFIG_WAKE_WORD_DISPLAY_NAME="Say \\"Hi\\""',
+        )
+        self.assertEqual(
+            build._kconfig_string_option("CONFIG_WAKE_WORD_DISPLAY_NAME", "a\\b"),
+            'CONFIG_WAKE_WORD_DISPLAY_NAME="a\\\\b"',
+        )
+        with self.assertRaises(ValueError):
+            build._kconfig_string_option(
+                "CONFIG_WAKE_WORD_DISPLAY_NAME", "two\nlines"
+            )
+
+    def test_wake_word_model_id_option_records_the_model(self):
+        self.assertEqual(
+            build._wake_word_model_id_option("wn10_ru_privetesp"),
+            'CONFIG_WAKE_WORD_MODEL_ID="wn10_ru_privetesp"',
+        )
+
+    def test_late_display_options_resolve_after_components_are_available(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            kconfig = Path(temp_dir) / "Kconfig.projbuild"
+            # Clean checkout: the model phrase is not resolvable yet.
+            self.assertEqual(
+                build._late_wake_word_display_options(
+                    "wn10_ru_privetesp",
+                    None,
+                    None,
+                    kconfig_path=Path(temp_dir) / "missing",
+                ),
+                [],
+            )
+            kconfig.write_text(
+                "config SR_WN_WN10_RU_PRIVETESP\n"
+                '    bool "Привет ESP (wn10_ru_privetesp)"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                build._late_wake_word_display_options(
+                    "wn10_ru_privetesp", None, None, kconfig_path=kconfig
+                ),
+                [
+                    'CONFIG_WAKE_WORD_DISPLAY_NAME="Привет ESP"',
+                    'CONFIG_WAKE_WORD_MODEL_ID="wn10_ru_privetesp"',
+                ],
+            )
+            # An explicit name or an already-resolved option is not redone.
+            self.assertEqual(
+                build._late_wake_word_display_options(
+                    "wn10_ru_privetesp",
+                    "Привет ESP",
+                    'CONFIG_WAKE_WORD_DISPLAY_NAME="Привет ESP"',
+                    kconfig_path=kconfig,
+                ),
+                [],
+            )
+
     def test_wake_word_alias_selects_target_engine(self):
         model, options, symbols = build._wake_word_sdkconfig_options(
             "nihaoxiaozhi",
@@ -1056,6 +1155,23 @@ class BuildOptionTests(unittest.TestCase):
                 model, options, _ = build._wake_word_sdkconfig_options("hiesp", target)
                 self.assertEqual(model, expected)
                 self.assertIn(f"CONFIG_SR_WN_{expected.upper()}=y", options)
+
+    def test_wn10_model_names_are_accepted(self):
+        model, options, symbols = build._wake_word_sdkconfig_options(
+            "wn10_ru_privetesp",
+            "esp32s3",
+        )
+        self.assertEqual(model, "wn10_ru_privetesp")
+        self.assertIn("CONFIG_USE_AFE_WAKE_WORD=y", options)
+        self.assertIn("CONFIG_SR_WN_WN10_RU_PRIVETESP=y", options)
+        self.assertEqual(
+            symbols,
+            ["CONFIG_USE_AFE_WAKE_WORD", "CONFIG_SR_WN_WN10_RU_PRIVETESP"],
+        )
+        with self.assertRaisesRegex(ValueError, "WakeNet9s"):
+            build._wake_word_sdkconfig_options("wn10_ru_privetesp", "esp32c5")
+        with self.assertRaisesRegex(ValueError, "Invalid wake word"):
+            build._wake_word_sdkconfig_options("wn11_ru_privetesp", "esp32s3")
 
     def test_wake_word_disabled_selects_no_model(self):
         model, options, symbols = build._wake_word_sdkconfig_options(
@@ -1214,6 +1330,81 @@ class BuildOptionTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertIn("CONFIG_OLED_SH1106_128X64", config_header)
 
+    def test_unsupported_board_display_models_are_rejected(self):
+        unsupported = {
+            "bread-compact-esp32-lcd": {
+                "LCD_NV3030B_240X320", "LCD_ST7796_320X480_NO_IPS",
+            },
+            "bread-compact-wifi-lcd": {"LCD_NV3030B_240X320"},
+            "bread-compact-wifi-s3cam": {"LCD_NV3030B_240X320"},
+            "bread-compact-ml307": {"OLED_SH1106_128X64"},
+            "wdmomo/esp32-cgc": {
+                "LCD_NV3030B_240X320", "LCD_ST7796_320X480_NO_IPS",
+            },
+        }
+        variants = build._collect_variants(idf_version=(6, 1, 0))
+        for board, models in unsupported.items():
+            board_variants = [v for v in variants if v["board"] == board]
+            self.assertTrue(board_variants, board)
+            for variant in board_variants:
+                definitions = variant["build_options"]
+                defaults = build._normalize_build_options(definitions, {})
+                fragment = build._build_options_sdkconfig(definitions, defaults, {})
+                for model in models:
+                    with self.subTest(board=board, name=variant["name"], model=model):
+                        with self.assertRaisesRegex(ValueError, "display_model must be one of"):
+                            build._normalize_build_options(definitions, {"display_model": model})
+                        self.assertIn(f"CONFIG_{model}=n", fragment)
+
+        fixed_display = next(v for v in variants if v["board"] == "hu-087")
+        self.assertNotIn("display_model", {o["key"] for o in fixed_display["build_options"]})
+
+    @unittest.skipUnless(shutil.which("cc"), "requires a C preprocessor")
+    def test_exposed_display_models_define_required_panel_configuration(self):
+        variants = build._collect_variants(idf_version=(6, 1, 0))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "driver").mkdir()
+            (root / "driver/gpio.h").write_text("", encoding="utf-8")
+            for variant in variants:
+                option = next((o for o in variant["build_options"]
+                               if o["key"] == "display_model"), None)
+                if option is None:
+                    continue
+                board_dir = ROOT / "main/boards" / variant["board"]
+                board_source = "\n".join(p.read_text(encoding="utf-8")
+                                         for p in board_dir.rglob("*.cc"))
+                for choice in option["choices"]:
+                    with self.subTest(board=variant["name"], model=choice["value"]):
+                        options = build._normalize_build_options(
+                            variant["build_options"], {"display_model": choice["value"]}
+                        )
+                        fragment = build._build_options_sdkconfig(
+                            variant["build_options"], options, {}
+                        )
+                        source = "\n".join(f"#define {line.split('=')[0]} 1"
+                                           for line in fragment if line.endswith("=y"))
+                        if variant["board"] == "wksmart/wk-esp32s3-dev":
+                            # The WK display family is a separate Kconfig choice
+                            # whose default is OLED, before the panel selection.
+                            source += "\n#define CONFIG_WK_ESP32S3_DEV_DISPLAY_OLED 1"
+                        source += f'\n#include "{board_dir / "config.h"}"\n'
+                        required = ["DISPLAY_WIDTH", "DISPLAY_HEIGHT"]
+                        if choice["value"].startswith("LCD_"):
+                            required.extend((
+                                "DISPLAY_BACKLIGHT_OUTPUT_INVERT", "DISPLAY_RGB_ORDER",
+                                "DISPLAY_SWAP_XY", "DISPLAY_MIRROR_X", "DISPLAY_MIRROR_Y",
+                                "DISPLAY_OFFSET_X", "DISPLAY_OFFSET_Y", "DISPLAY_SPI_MODE",
+                            ))
+                        for symbol in required:
+                            if re.search(rf"\b{symbol}\b", board_source):
+                                source += f"#ifndef {symbol}\n#error Missing {symbol}\n#endif\n"
+                        result = subprocess.run(
+                            ["cc", "-E", "-x", "c", "-I", directory, "-"],
+                            input=source, text=True, capture_output=True,
+                        )
+                        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_bread_compact_nt26_supports_sh1106(self):
         board_dir = ROOT / "main/boards/bread-compact-nt26"
         config_header = (board_dir / "config.h").read_text(encoding="utf-8")
@@ -1323,6 +1514,50 @@ class BuildOptionTests(unittest.TestCase):
         self.assertIn("CONFIG_XIAOZHI_CAMERA_MIRROR_CONFIGURED=y", options)
         self.assertIn("CONFIG_XIAOZHI_CAMERA_HMIRROR=n", options)
         self.assertIn("CONFIG_XIAOZHI_CAMERA_VFLIP=y", options)
+
+    def test_s31_camera_orientation_defaults_to_auto_and_preserves_manual_overrides(self):
+        config = json.loads(
+            (ROOT / "main/boards/espressif/esp32-s31-korvo-1/config.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        build_config = config["builds"][0]
+        definitions = build._build_option_definitions(
+            "espressif/esp32-s31-korvo-1",
+            config["target"],
+            "CONFIG_BOARD_TYPE_ESP32_S31_KORVO_1",
+            build_config,
+        )
+        # Returning to auto must clear a previous build's explicit override.
+        base = {"CONFIG_XIAOZHI_CAMERA_MIRROR_CONFIGURED": "y"}
+        for requested, expected in (
+            ({}, {"CONFIG_XIAOZHI_CAMERA_MIRROR_CONFIGURED=n"}),
+            ({"camera_hmirror": True}, {
+                "CONFIG_XIAOZHI_CAMERA_MIRROR_CONFIGURED=y",
+                "CONFIG_XIAOZHI_CAMERA_HMIRROR=y",
+                "CONFIG_XIAOZHI_CAMERA_VFLIP=n",
+            }),
+            ({"camera_orientation": "manual"}, {
+                "CONFIG_XIAOZHI_CAMERA_MIRROR_CONFIGURED=y",
+                "CONFIG_XIAOZHI_CAMERA_HMIRROR=n",
+                "CONFIG_XIAOZHI_CAMERA_VFLIP=n",
+            }),
+            ({"camera_hmirror": False, "camera_vflip": False}, {
+                "CONFIG_XIAOZHI_CAMERA_MIRROR_CONFIGURED=y",
+                "CONFIG_XIAOZHI_CAMERA_HMIRROR=n",
+                "CONFIG_XIAOZHI_CAMERA_VFLIP=n",
+            }),
+            ({"camera_orientation": "auto", "camera_hmirror": True}, {
+                "CONFIG_XIAOZHI_CAMERA_MIRROR_CONFIGURED=n",
+            }),
+        ):
+            with self.subTest(requested=requested):
+                normalized = build._normalize_build_options(definitions, requested)
+                options = build._build_options_sdkconfig(definitions, normalized, base)
+                mirror_options = {
+                    option for option in options if option.startswith("CONFIG_XIAOZHI_CAMERA_")
+                }
+                self.assertEqual(mirror_options, expected)
 
     def test_blufi_expansion_disables_hotspot(self):
         definitions = [{
@@ -1678,6 +1913,14 @@ class CliTests(unittest.TestCase):
             "  - variant-b\n",
         )
 
+    def test_non_build_modes_reject_wake_word_display_name(self):
+        for mode in ("--list-boards", "--list-languages", "--list-wake-words", "--select-changed"):
+            with self.subTest(mode=mode), contextlib.redirect_stderr(io.StringIO()) as error:
+                with self.assertRaises(SystemExit) as raised:
+                    build.main([mode, "--wake-word-display-name", "Hello"])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn(mode, error.getvalue())
+
     def test_list_languages_supports_json(self):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
@@ -1727,6 +1970,7 @@ class CliTests(unittest.TestCase):
             create_zip=False,
             language=None,
             wake_word=None,
+            wake_word_display_name=None,
             build_options=None,
             idf_version=(6, 0, 2),
         )
