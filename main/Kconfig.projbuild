@@ -1218,6 +1218,8 @@ menu "Camera Configuration"
         help
             Stream JPEG video frames to the server over the WebSocket binary
             channel while the device is in the listening or speaking state.
+            If the server enables proactive presence, the device also keeps
+            the WebSocket open in idle state and streams at 1 fps.
 
             Only the lckfb/szpi-esp32s3 board enables this option by default.
             Frames are wrapped in BinaryProtocol4 with type=2, see

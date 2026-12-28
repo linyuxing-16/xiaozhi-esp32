@@ -190,15 +190,15 @@ bool Esp32Camera::StartStream(int fps, int width, int height) {
         ESP_LOGE(TAG, "StartStream ignored: camera is not initialized");
         return false;
     }
-    if (stream_running_.load()) {
-        return true;
-    }
     if (fps <= 0) {
         fps = 10;
     } else if (fps > 30) {
         fps = 30;
     }
-    stream_fps_ = fps;
+    stream_fps_.store(fps);
+    if (stream_running_.load()) {
+        return true;
+    }
 
     stream_exit_done_.store(false);
     if (stream_thread_.joinable()) {
@@ -214,7 +214,7 @@ bool Esp32Camera::StartStream(int fps, int width, int height) {
                 if (fail_count++ < 3) {
                     ESP_LOGW(TAG, "Stream: camera frame fetch failed");
                 }
-                vTaskDelay(pdMS_TO_TICKS(1000 / stream_fps_));
+                vTaskDelay(pdMS_TO_TICKS(1000 / stream_fps_.load()));
                 continue;
             }
             fail_count = 0;
@@ -322,12 +322,12 @@ bool Esp32Camera::StartStream(int fps, int width, int height) {
             }
 
             esp_camera_fb_return(fb);
-            vTaskDelay(pdMS_TO_TICKS(1000 / stream_fps_));
+            vTaskDelay(pdMS_TO_TICKS(1000 / stream_fps_.load()));
         }
         stream_exit_done_.store(true);
     });
     stream_thread_.detach();
-    ESP_LOGI(TAG, "Video stream started at %d fps", stream_fps_);
+    ESP_LOGI(TAG, "Video stream started at %d fps", stream_fps_.load());
     return true;
 #else
     (void)fps;

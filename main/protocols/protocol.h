@@ -86,6 +86,8 @@ public:
     virtual void CloseAudioChannel(bool send_goodbye = true) = 0;
     virtual bool IsAudioChannelOpened() const = 0;
     virtual bool SendAudio(std::unique_ptr<AudioStreamPacket> packet) = 0;
+    virtual bool SupportsVideoStream() const { return false; }
+    virtual bool IsProactivePresenceEnabled() const { return false; }
 
     /**
      * 发送一帧视频（JPEG）。默认实现返回 false，表示当前传输不支持视频上行。

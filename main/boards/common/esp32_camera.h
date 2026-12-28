@@ -38,7 +38,7 @@ private:
     std::atomic<bool> stream_running_{false};
     std::atomic<bool> stream_exit_done_{true};   // 线程退出完成后置 true
     std::thread stream_thread_;                  // 仅作为 detached 句柄容器，永不 join
-    int stream_fps_ = 10;
+    std::atomic<int> stream_fps_{10};
     // 保护推流线程内部的 JPEG 编码缓冲，避免与 Capture()/Explain() 共享数据
     std::mutex stream_mutex_;
     std::vector<uint8_t> stream_jpeg_buf_;

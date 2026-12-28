@@ -190,6 +190,7 @@ private:
     std::mutex video_mutex_;
     std::deque<VideoFrameSlot> video_queue_;
     bool video_stream_active_ = false;
+    int video_stream_fps_ = 0;
     bool video_send_pending_ = false;
 #endif  // CONFIG_XIAOZHI_VIDEO_STREAM
 
@@ -217,8 +218,12 @@ private:
     void HideStartupWakeWordHint();
     void StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles);
     void StopNotification();
-    void StartVideoStream();
+    void StartVideoStream(int fps = 0);
     void StopVideoStream();
+    void StartProactivePresence();
+    void ScheduleProactivePresenceRetry();
+    std::atomic<bool> proactive_presence_retry_pending_{false};
+    bool proactive_presence_negotiated_ = false;
     void HandleNotificationFinished(uint32_t playback_id, bool success);
 
     // Activation task (runs in background)

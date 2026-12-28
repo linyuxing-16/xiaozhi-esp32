@@ -418,6 +418,11 @@ void Application::HandleActivationDoneEvent() {
             // Play the success sound to indicate the device is ready
             audio_service_.PlaySound(Lang::Sounds::OGG_SUCCESS);
         });
+#if CONFIG_XIAOZHI_VIDEO_STREAM
+        if (protocol_ && protocol_->SupportsVideoStream()) {
+            Schedule([this]() { StartProactivePresence(); });
+        }
+#endif
     }
 }
 
@@ -650,11 +655,13 @@ void Application::InitializeProtocol() {
         CancelTts();
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
         Schedule([this]() {
-            // 通道关闭后停止推流
             StopVideoStream();
             auto display = Board::GetInstance().GetDisplay();
             display->SetChatMessage("system", "");
             SetDeviceState(kDeviceStateIdle);
+            if (proactive_presence_negotiated_) {
+                ScheduleProactivePresenceRetry();
+            }
         });
     });
 
@@ -938,7 +945,12 @@ void Application::HandleToggleChatEvent() {
     } else if (state == kDeviceStateSpeaking) {
         AbortSpeaking(kAbortReasonNone);
     } else if (state == kDeviceStateListening) {
-        protocol_->CloseAudioChannel();
+        if (protocol_->IsProactivePresenceEnabled()) {
+            protocol_->SendStopListening();
+            SetDeviceState(kDeviceStateIdle);
+        } else {
+            protocol_->CloseAudioChannel();
+        }
     }
 }
 
@@ -1235,8 +1247,12 @@ void Application::HandleStateChangedEvent() {
     switch (new_state) {
         case kDeviceStateUnknown:
         case kDeviceStateIdle:
-            // 空闲状态停止视频推流（D10：仅 listening/speaking 推流）
-            StopVideoStream();
+            if (protocol_ && protocol_->IsAudioChannelOpened() &&
+                protocol_->IsProactivePresenceEnabled()) {
+                StartVideoStream(1);
+            } else {
+                StopVideoStream();
+            }
             // Keep a just-raised network error visible. SetDeviceState(idle)
             // queues STATE_CHANGED after Alert(), and the idle handler would
             // otherwise wipe the status, emotion, and chat message.
@@ -1295,16 +1311,24 @@ void Application::HandleStateChangedEvent() {
     }
 }
 
-void Application::StartVideoStream() {
+void Application::StartVideoStream(int fps) {
 #if CONFIG_XIAOZHI_VIDEO_STREAM
-    if (video_stream_active_) {
-        return;
-    }
     if (protocol_ == nullptr || !protocol_->IsAudioChannelOpened()) {
         return;
     }
     auto camera = Board::GetInstance().GetCamera();
     if (camera == nullptr) {
+        return;
+    }
+    const int target_fps = fps > 0 ? fps : CONFIG_XIAOZHI_VIDEO_STREAM_FPS;
+    if (video_stream_active_ && video_stream_fps_ == target_fps) {
+        return;
+    }
+    if (video_stream_active_) {
+        camera->StartStream(target_fps, CONFIG_XIAOZHI_VIDEO_STREAM_WIDTH,
+                            CONFIG_XIAOZHI_VIDEO_STREAM_HEIGHT);
+        video_stream_fps_ = target_fps;
+        ESP_LOGI(TAG, "Video stream rate changed to %d fps", target_fps);
         return;
     }
 
@@ -1356,15 +1380,62 @@ void Application::StartVideoStream() {
         }
     });
 
-    if (!camera->StartStream(CONFIG_XIAOZHI_VIDEO_STREAM_FPS, CONFIG_XIAOZHI_VIDEO_STREAM_WIDTH,
+    if (!camera->StartStream(target_fps, CONFIG_XIAOZHI_VIDEO_STREAM_WIDTH,
                              CONFIG_XIAOZHI_VIDEO_STREAM_HEIGHT)) {
         // 摄像头不支持推流：撤销回调，避免残留
         camera->OnFrame(nullptr);
         return;
     }
     video_stream_active_ = true;
-    ESP_LOGI(TAG, "Video stream started (%d fps)", CONFIG_XIAOZHI_VIDEO_STREAM_FPS);
+    video_stream_fps_ = target_fps;
+    ESP_LOGI(TAG, "Video stream started (%d fps)", target_fps);
 #endif  // CONFIG_XIAOZHI_VIDEO_STREAM
+}
+
+void Application::StartProactivePresence() {
+#if CONFIG_XIAOZHI_VIDEO_STREAM
+    if (!protocol_ || !protocol_->SupportsVideoStream() ||
+        GetDeviceState() != kDeviceStateIdle) {
+        return;
+    }
+    if (!protocol_->IsAudioChannelOpened() && !protocol_->OpenAudioChannel()) {
+        ScheduleProactivePresenceRetry();
+        return;
+    }
+    if (!protocol_->IsProactivePresenceEnabled()) {
+        proactive_presence_negotiated_ = false;
+        protocol_->CloseAudioChannel(false);
+        Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+        return;
+    }
+
+    proactive_presence_negotiated_ = true;
+    Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+    StartVideoStream(1);
+#endif
+}
+
+void Application::ScheduleProactivePresenceRetry() {
+#if CONFIG_XIAOZHI_VIDEO_STREAM
+    bool expected = false;
+    if (!proactive_presence_retry_pending_.compare_exchange_strong(expected, true)) {
+        return;
+    }
+
+    const BaseType_t result = xTaskCreate(
+        [](void* context) {
+            auto* app = static_cast<Application*>(context);
+            vTaskDelay(pdMS_TO_TICKS(5000));
+            app->proactive_presence_retry_pending_.store(false);
+            app->Schedule([app]() { app->StartProactivePresence(); });
+            vTaskDelete(nullptr);
+        },
+        "presence_retry", 3072, this, 2, nullptr);
+    if (result != pdPASS) {
+        proactive_presence_retry_pending_.store(false);
+        ESP_LOGE(TAG, "Failed to create proactive presence retry task");
+    }
+#endif
 }
 
 void Application::StopVideoStream() {
@@ -1376,6 +1447,7 @@ void Application::StopVideoStream() {
             camera->OnFrame(nullptr);
         }
         video_stream_active_ = false;
+        video_stream_fps_ = 0;
         ESP_LOGI(TAG, "Video stream stopped");
     }
     std::lock_guard<std::mutex> lock(video_mutex_);

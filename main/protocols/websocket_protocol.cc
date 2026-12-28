@@ -76,7 +76,13 @@ bool WebsocketProtocol::SendVideoFrame(const uint8_t* data, size_t len, uint32_t
     bp4->payload_size = htonl(static_cast<uint32_t>(len));
     memcpy(bp4->payload, data, len);
 
-    return websocket_->Send(serialized.data(), serialized.size(), true);
+    const bool sent = websocket_->Send(serialized.data(), serialized.size(), true);
+    if (sent && proactive_presence_enabled_.load()) {
+        const auto now = std::chrono::steady_clock::now().time_since_epoch();
+        last_proactive_video_send_ms_.store(
+            std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+    }
+    return sent;
 #else
     (void)data;
     (void)len;
@@ -100,7 +106,31 @@ bool WebsocketProtocol::SendText(const std::string& text) {
 }
 
 bool WebsocketProtocol::IsAudioChannelOpened() const {
-    return websocket_ != nullptr && websocket_->IsConnected() && !error_occurred_ && !IsTimeout();
+    if (websocket_ == nullptr || !websocket_->IsConnected() || error_occurred_) {
+        return false;
+    }
+    if (proactive_presence_enabled_.load()) {
+        const auto last_video_send_ms = last_proactive_video_send_ms_.load();
+        const auto now = std::chrono::steady_clock::now().time_since_epoch();
+        const auto now_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
+        if (last_video_send_ms > 0 && now_ms - last_video_send_ms <= 120000) {
+            return true;
+        }
+    }
+    return !IsTimeout();
+}
+
+bool WebsocketProtocol::SupportsVideoStream() const {
+#if CONFIG_XIAOZHI_VIDEO_STREAM
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool WebsocketProtocol::IsProactivePresenceEnabled() const {
+    return proactive_presence_enabled_.load();
 }
 
 void WebsocketProtocol::CloseAudioChannel(bool send_goodbye) {
@@ -276,6 +306,18 @@ void WebsocketProtocol::ParseServerHello(const cJSON* root) {
         ESP_LOGE(TAG, "Unsupported transport: %s", transport->valuestring);
         return;
     }
+
+    bool proactive_presence_enabled = false;
+    const auto* features = cJSON_GetObjectItem(root, "features");
+    if (cJSON_IsObject(features)) {
+        const auto* video = cJSON_GetObjectItem(features, "video");
+        if (cJSON_IsObject(video)) {
+            const auto* presence = cJSON_GetObjectItem(video, "proactive_presence");
+            proactive_presence_enabled = cJSON_IsTrue(presence);
+        }
+    }
+    proactive_presence_enabled_.store(proactive_presence_enabled);
+    last_proactive_video_send_ms_.store(0);
 
     auto session_id = cJSON_GetObjectItem(root, "session_id");
     if (cJSON_IsString(session_id)) {
